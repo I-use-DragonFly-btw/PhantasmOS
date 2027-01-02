@@ -81,10 +81,19 @@ package body Per_CPU is
    end Current_CPU_Addr;
 
    function My_CPU_ID return CPU_ID is
-      C : Per_CPU_Data
-        with Import, Address => Current_CPU_Addr;
+      use type System.Address;
+      Addr : constant System.Address := Current_CPU_Addr;
    begin
-      return C.Self_ID;
+      if Addr = System.Null_Address then
+         return 0;
+      end if;
+
+      declare
+         C : Per_CPU_Data
+           with Import, Address => Addr;
+      begin
+         return C.Self_ID;
+      end;
    end My_CPU_ID;
 
    function Online_CPU_Count return Unsigned_32 is
@@ -92,18 +101,24 @@ package body Per_CPU is
       return SWKT_Atomics.Load_Acquire_U32 (Online_Count'Address);
    end Online_CPU_Count;
 
+   GICD_SGIR_Addr : constant Unsigned_64 := 16#FFFF_FFFC_0800_0F00#;
+
    procedure Send_IPI (Target : CPU_ID) is
-      Affinity : Unsigned_64;
-      pragma Unreferenced (Affinity);
+      SGIR : Unsigned_32
+        with Import, Volatile,
+             Address => To_Address (Integer_Address (GICD_SGIR_Addr));
+      Val  : Unsigned_32;
    begin
       if Online_CPU_Count <= 1 or else Target >= Total_CPUs then
          return;
       end if;
 
-      Affinity := CPU_Topology.Affinity_Of (Target);
-      SWKT_Atomics.DSB_ISHST;
-      --  Wire doorbell here when bringing up secondary cores:
-      --    QEMU virt (GICv2): GICD_SGIR write for (Target, IPI_SGI_ID)
-      --    i.MX8MQ   (GICv3): ICC_SGI1R_EL1 write using Affinity and IPI_SGI_ID
+      --  GICv2 CPUTargetList covers CPUs 0 .. 7
+      if Target < 8 then
+         SWKT_Atomics.DSB_ISHST;
+         --  TargetListFilter = 00 (use CPUTargetList), SGIINTID = IPI_SGI_ID (0)
+         Val  := Shift_Left (Unsigned_32 (1), 16 + Target) or Unsigned_32 (IPI_SGI_ID);
+         SGIR := Val;
+      end if;
    end Send_IPI;
 end Per_CPU;

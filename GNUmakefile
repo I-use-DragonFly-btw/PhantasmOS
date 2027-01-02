@@ -7,9 +7,11 @@ QEMU      := qemu-system-aarch64
 BUILD     := build
 SPECS     := source/specs
 BODIES    := source/bodies
+ASM_DIR   := source/asm
 LDSCR     := source/ld/linker0.ld
 SYMSCR    := scripts/gen_symtab.sh
 
+ASFLAGS   := -Isource/asm/boot -Isource/asm/syscalls -Isource/asm/userspace
 ADAFLAGS  := -c -gnat2022 -gnatec=gnat.adc -I$(SPECS) \
              -O2 -fno-tree-loop-distribute-patterns \
              -fno-optimize-sibling-calls \
@@ -18,12 +20,26 @@ ADAFLAGS  := -c -gnat2022 -gnatec=gnat.adc -I$(SPECS) \
 LDFLAGS   := -T $(LDSCR) -nostdlib
 QEMUFLAGS := -M virt -cpu cortex-a53 -nographic -nic none
 
+# Ada sources -> build/ada_<name>.o (prevents collisions with .S files)
 ADA_SRCS  := $(wildcard $(BODIES)/*.adb)
 ADA_SPECS := $(wildcard $(SPECS)/*.ads)
 ADA_OBJS  := $(patsubst $(BODIES)/%.adb,$(BUILD)/%.o,$(ADA_SRCS))
 
-CORE_OBJS := $(BUILD)/boot.o $(BUILD)/dtb.o $(BUILD)/vectors.o $(ADA_OBJS)
-BOOT_SHIM := $(BUILD)/img_header.o
+# Discover all .S files under source/asm/ (up to 2 levels deep)
+ASM_ALL   := $(wildcard $(ASM_DIR)/*.S $(ASM_DIR)/*/*.S $(ASM_DIR)/*/*/*.S)
+ASM_INCS  := $(wildcard $(ASM_DIR)/*.inc $(ASM_DIR)/*/*.inc $(ASM_DIR)/*/*/*.inc)
+
+# Exclude special-position objects from CORE_OBJS
+BOOT_SHIM_SRC := $(ASM_DIR)/boot/img_header.S
+SYMTAB_EMPTY  := $(ASM_DIR)/symtab_empty.S
+ASM_CORE_SRCS := $(filter-out $(BOOT_SHIM_SRC) $(SYMTAB_EMPTY),$(ASM_ALL))
+
+# Mirror directory structure under build/asm/ to prevent filename collisions
+ASM_OBJS      := $(patsubst $(ASM_DIR)/%.S,$(BUILD)/asm/%.o,$(ASM_CORE_SRCS))
+BOOT_SHIM     := $(BUILD)/asm/boot/img_header.o
+SYMTAB_EMPTY_O := $(BUILD)/asm/symtab_empty.o
+
+CORE_OBJS := $(ASM_OBJS) $(ADA_OBJS)
 
 .PHONY: all run clean rebuild
 
@@ -40,37 +56,17 @@ clean:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/boot.o: source/asm/boot/boot.S | $(BUILD)
-	$(AS) $< -o $@
-	
-$(BUILD)/img_header.o: source/asm/boot/img_header.S | $(BUILD)
-	$(AS) $< -o $@
+# Generic assembly rule: mirrors subdirectories automatically
+$(BUILD)/asm/%.o: $(ASM_DIR)/%.S $(ASM_INCS) | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) $< -o $@
 
-$(BUILD)/dtb.o: source/asm/boot/dtb.S source/asm/boot/dtb.inc | $(BUILD)
-	$(AS) -Isource/asm/boot $< -o $@
-
-$(BUILD)/vectors.o: source/asm/exceptions/vectors.S | $(BUILD)
-	$(AS) $< -o $@
-
-$(BUILD)/symtab_empty.o: source/asm/symtab_empty.S | $(BUILD)
-	$(AS) $< -o $@
-	
-$(BUILD)/swkt_switch.o: source/asm/tasks/swkt_switch.S | $(BUILD)
-	$(AS) $< -o $@
-
-$(BUILD)/swkt_atomics_asm.o: source/asm/tasks/swkt_atomics.S | $(BUILD)
-	$(AS) $< -o $@
-
-$(BUILD)/memset.o: source/asm/memset.S | $(BUILD)
-	$(AS) $< -o $@
-
+# Generic Ada rule
 $(BUILD)/%.o: $(BODIES)/%.adb $(ADA_SPECS) gnat.adc | $(BUILD)
 	$(CC) $(ADAFLAGS) $< -o $@
 
-CORE_OBJS += $(BUILD)/swkt_switch.o $(BUILD)/swkt_atomics_asm.o $(BUILD)/memset.o
-
-$(BUILD)/kernel_pass1.elf: $(BOOT_SHIM) $(CORE_OBJS) $(BUILD)/symtab_empty.o $(LDSCR) | $(BUILD)
-	$(LD) $(LDFLAGS) $(BOOT_SHIM) $(CORE_OBJS) $(BUILD)/symtab_empty.o -o $@
+$(BUILD)/kernel_pass1.elf: $(BOOT_SHIM) $(CORE_OBJS) $(SYMTAB_EMPTY_O) $(LDSCR) | $(BUILD)
+	$(LD) $(LDFLAGS) $(BOOT_SHIM) $(CORE_OBJS) $(SYMTAB_EMPTY_O) -o $@
 
 $(BUILD)/kernel.elf: $(BOOT_SHIM) $(CORE_OBJS) $(BUILD)/symtab.o $(LDSCR) | $(BUILD)
 	$(LD) $(LDFLAGS) $(BOOT_SHIM) $(CORE_OBJS) $(BUILD)/symtab.o -o $@

@@ -7,7 +7,7 @@ _img_header:
     b       _start                      /* 0x00: code0 (jump to kernel entry) */
     .long   0                           /* 0x04: code1 */
     .quad   0x80000                     /* 0x08: text_offset (0x40000000 + 0x80000) */
-    .quad   __kernel_end - _img_header  /* 0x10: image_size (includes .bss and stack) */
+    .quad   __kernel_end_phys - _img_header  /* 0x10: image_size (includes .bss and stack) */
     .quad   0                           /* 0x18: flags (little-endian) */
     .quad   0                           /* 0x20: res2 */
     .quad   0                           /* 0x28: res3 */

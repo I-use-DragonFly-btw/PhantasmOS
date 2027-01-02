@@ -7,12 +7,18 @@ with MPSC_Inbox;
 with Per_CPU;
 with SWKT_Mem;
 with SWKT_FP;
+with Heap;
 
 package body SWKT is
    use System.Machine_Code;
    use System.Storage_Elements;
    use SWKT_Atomics;
    use type System.Address;
+   
+   procedure PCB_On_Task_Switch
+     (CPU_Idx : Unsigned_32;
+      Task_H  : Task_Handle)
+     with Import, Convention => C, External_Name => "pcb_on_task_switch";
    
    procedure Context_Switch
      (Old_SP_Slot : System.Address;
@@ -27,6 +33,28 @@ package body SWKT is
 
    Task_Trampoline_Sym : Character
      with Import, Convention => C, External_Name => "swkt_task_trampoline";
+     
+     
+     type Prealloc_Entry is record
+      Idle_Handle  : Task_Handle;
+      Feather_Base : Unsigned_64;
+   end record
+     with Alignment => 8;
+
+   Prealloc_Stride : constant := 16;
+
+   pragma Compile_Time_Error
+     (Prealloc_Entry'Size > Prealloc_Stride * 8,
+      "Prealloc_Entry exceeds 16 bytes");
+
+   Prealloc_Base  : System.Address;
+   Prealloc_Count : Natural;
+
+   function Prealloc_Addr (Idx : Natural) return System.Address is
+   begin
+      return Prealloc_Base
+        + Storage_Offset (Unsigned_64 (Idx) * Unsigned_64 (Prealloc_Stride));
+   end Prealloc_Addr;
 
    function Priority_For (Tier : Weight_Tier) return Priority_Band is
    begin
@@ -117,6 +145,7 @@ package body SWKT is
 
       return Head;
    end Queue_Pop_Head;
+   
 
    procedure Enqueue_Ready
      (C       : in out Per_CPU_Data;
@@ -232,6 +261,9 @@ package body SWKT is
       Msg  : IPI_Message;
    begin
       SWKT_FP.On_Switch_In (C, C.Current);
+      PCB_On_Task_Switch (Unsigned_32 (C.Self_ID), C.Current);
+      
+      
 
       if Reap /= Null_Task then
          C.Pending_Reap := Null_Task;
@@ -551,23 +583,29 @@ package body SWKT is
       Boot_Stack_Bottom : System.Address;
       Boot_Stack_Top    : System.Address) return Boolean
    is
-      C       : Per_CPU_Data
-        with Import, Address => Per_CPU.Slot_Addr (ID);
+      Idx     : constant Natural     := Natural (ID);
       Idle    : Task_Handle;
       F_Stack : Unsigned_64;
       Base    : constant Unsigned_64 := Unsigned_64 (To_Integer (Boot_Stack_Bottom));
       Top     : constant Unsigned_64 := Unsigned_64 (To_Integer (Boot_Stack_Top));
    begin
-      F_Stack := SWKT_Mem.Alloc_Stack (Feather_Stack_Size);
-      if F_Stack = 0 then
+      if Prealloc_Base = System.Null_Address or else Idx >= Prealloc_Count then
          return False;
       end if;
 
-      Idle := SWKT_Mem.Alloc_TCB (ID, C.TCB_Free_List);
-      if Idle = Null_Task then
-         SWKT_Mem.Free_Stack (F_Stack, Feather_Stack_Size);
-         return False;
-      end if;
+      declare
+         Slot : Prealloc_Entry
+           with Import, Address => Prealloc_Addr (Idx);
+      begin
+         F_Stack := Slot.Feather_Base;
+         Idle    := Slot.Idle_Handle;
+         if F_Stack = 0 or else Idle = Null_Task then
+            return False;
+         end if;
+
+         Slot.Feather_Base := 0;
+         Slot.Idle_Handle  := Null_Task;
+      end;
 
       declare
          Idle_T : TCB
@@ -595,7 +633,8 @@ package body SWKT is
       Boot_Stack_Bottom : System.Address;
       Boot_Stack_Top    : System.Address) return Boolean
    is
-      Count : Positive;
+      Count       : Positive;
+      Table_Bytes : Unsigned_64;
    begin
       if not CPU_Topology.Is_Initialized then
          CPU_Topology.Init_From_DTB (DTB_Addr, DTB_Size);
@@ -609,6 +648,55 @@ package body SWKT is
          return False;
       end if;
 
+      Table_Bytes :=
+        (Unsigned_64 (Count) * Unsigned_64 (Prealloc_Stride)
+         + Heap.Page_Size - 1)
+        and not (Heap.Page_Size - 1);
+
+      Prealloc_Count := 0;
+      Prealloc_Base  := Heap.Alloc (Heap.Low_Heap, Table_Bytes);
+      if Prealloc_Base = System.Null_Address then
+         return False;
+      end if;
+
+      for I in 0 .. Count - 1 loop
+         declare
+            Slot : Prealloc_Entry
+              with Import, Address => Prealloc_Addr (I);
+         begin
+            Slot.Idle_Handle  := Null_Task;
+            Slot.Feather_Base := 0;
+         end;
+      end loop;
+
+      for I in 0 .. Count - 1 loop
+         declare
+            ID      : constant CPU_ID := CPU_ID (I);
+            C       : Per_CPU_Data
+              with Import, Address => Per_CPU.Slot_Addr (ID);
+            F_Stack : Unsigned_64;
+            Idle    : Task_Handle;
+            Slot    : Prealloc_Entry
+              with Import, Address => Prealloc_Addr (I);
+         begin
+            F_Stack := SWKT_Mem.Alloc_Stack (Feather_Stack_Size);
+            if F_Stack = 0 then
+               return False;
+            end if;
+
+            Idle := SWKT_Mem.Alloc_TCB (ID, C.TCB_Free_List);
+            if Idle = Null_Task then
+               SWKT_Mem.Free_Stack (F_Stack, Feather_Stack_Size);
+               return False;
+            end if;
+
+            Slot.Idle_Handle  := Idle;
+            Slot.Feather_Base := F_Stack;
+         end;
+      end loop;
+
+      Prealloc_Count := Count;
+      DSB_ISHST;
       return Init_CPU (0, Boot_Stack_Bottom, Boot_Stack_Top);
    end Init_Boot_System;
 

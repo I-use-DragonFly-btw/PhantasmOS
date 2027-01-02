@@ -6,13 +6,11 @@ package body GIC is
    use Interfaces;
    use System.Storage_Elements;
 
-   GICD_Base : constant := 16#0800_0000#;
-   GICC_Base : constant := 16#0801_0000#;
+   GICD_Base : constant := 16#FFFF_FFFC_0800_0000#;
+   GICC_Base : constant := 16#FFFF_FFFC_0801_0000#;
 
    GICD_CTLR : Unsigned_32
      with Volatile, Address => To_Address (GICD_Base + 16#000#);
-   GICD_ISENABLER0 : Unsigned_32
-     with Volatile, Address => To_Address (GICD_Base + 16#100#);
 
    GICC_CTLR : Unsigned_32
      with Volatile, Address => To_Address (GICC_Base + 16#000#);
@@ -31,8 +29,33 @@ package body GIC is
    end Init;
 
    procedure Enable_IRQ (INTID : Natural) is
+      Reg_Off : Integer_Address;
+      Bit     : Natural;
    begin
-      GICD_ISENABLER0 := Shift_Left (1, INTID);
+      if INTID >= 1020 then
+         return;
+      end if;
+
+      --  SPIs (INTID >= 32) must be routed to a target CPU before enabling
+      if INTID >= 32 then
+         declare
+            Target_Reg : Unsigned_8
+              with Volatile,
+                   Address => To_Address (GICD_Base + 16#800# + Integer_Address (INTID));
+         begin
+            Target_Reg := 16#01#; -- Route to CPU 0
+         end;
+      end if;
+
+      Reg_Off := 16#100# + Integer_Address ((INTID / 32) * 4);
+      Bit     := INTID mod 32;
+
+      declare
+         ISENABLER : Unsigned_32
+           with Volatile, Address => To_Address (GICD_Base + Reg_Off);
+      begin
+         ISENABLER := Shift_Left (Unsigned_32 (1), Bit);
+      end;
    end Enable_IRQ;
 
    function Acknowledge_IRQ return Unsigned_32 is

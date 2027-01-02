@@ -1,6 +1,8 @@
 with Diagnostics;
 with Heap;
+with Heap_Arenas;
 with Interfaces;
+with Per_CPU;
 with System;
 with System.Machine_Code;
 with System.Storage_Elements;
@@ -11,6 +13,7 @@ package body Slab is
    use System.Machine_Code;
    use System.Storage_Elements;
 
+   Max_CPUs       : constant := 8;
    Page_Mask      : constant Unsigned_64 := Heap.Page_Size - 1;
    Num_Classes    : constant := 8; -- 16, 32, 64, 128, 256, 512, 1024, 2048 B
    Descs_Per_Page : constant := 63;
@@ -50,13 +53,37 @@ package body Slab is
 
    type Class_Heads is array (Heap.Heap_ID, Class_ID) of Unsigned_64;
 
-   Head_Meta_Page : Slab_Meta_Page;
-   Head_Meta_Addr : Unsigned_64 := 0;
-   Meta_Head      : Unsigned_64 := 0;
-   Meta_Tail      : Unsigned_64 := 0;
-   Meta_Pages     : Unsigned_64 := 0;
-   Classes        : Class_Heads;
-   Initialized    : Boolean     := False;
+   type CPU_Slab_State is record
+      Head_Meta_Page : Slab_Meta_Page;
+      Head_Meta_Addr : Unsigned_64;
+      Meta_Head      : Unsigned_64;
+      Meta_Tail      : Unsigned_64;
+      Meta_Pages     : Unsigned_64;
+      Classes        : Class_Heads;
+   end record
+     with Alignment => 64;
+
+   States      : array (0 .. Max_CPUs - 1) of CPU_Slab_State;
+   Initialized : Boolean;
+
+   function My_CPU_Idx return Natural is
+      TPIDR : Unsigned_64;
+      ID    : Natural;
+   begin
+      Asm ("mrs %0, tpidr_el1",
+           Outputs  => Unsigned_64'Asm_Output ("=r", TPIDR),
+           Volatile => True);
+
+      if TPIDR = 0 then
+         return 0;
+      end if;
+
+      ID := Natural (Per_CPU.My_CPU_ID);
+      if ID < Max_CPUs then
+         return ID;
+      end if;
+      return 0;
+   end My_CPU_Idx;
 
    function Mask_IRQs return Unsigned_64 is
       Saved : Unsigned_64;
@@ -110,32 +137,35 @@ package body Slab is
 
    procedure Init is
    begin
-      Head_Meta_Addr      := Unsigned_64 (To_Integer (Head_Meta_Page'Address));
-      Head_Meta_Page.Next := 0;
-      Head_Meta_Page.Prev := 0;
-      Head_Meta_Page.Used := 0;
-      Head_Meta_Page.Pad  := 0;
+      for CPU in 0 .. Max_CPUs - 1 loop
+         States (CPU).Head_Meta_Addr      :=
+           Unsigned_64 (To_Integer (States (CPU).Head_Meta_Page'Address));
+         States (CPU).Head_Meta_Page.Next := 0;
+         States (CPU).Head_Meta_Page.Prev := 0;
+         States (CPU).Head_Meta_Page.Used := 0;
+         States (CPU).Head_Meta_Page.Pad  := 0;
 
-      for I in 1 .. Descs_Per_Page loop
-         Head_Meta_Page.Descs (I).Class_Idx := 0;
-         Head_Meta_Page.Descs (I).Page_Base := 0;
-      end loop;
+         for I in 1 .. Descs_Per_Page loop
+            States (CPU).Head_Meta_Page.Descs (I).Class_Idx := 0;
+            States (CPU).Head_Meta_Page.Descs (I).Page_Base := 0;
+         end loop;
 
-      Meta_Head  := Head_Meta_Addr;
-      Meta_Tail  := Head_Meta_Addr;
-      Meta_Pages := 1;
+         States (CPU).Meta_Head  := States (CPU).Head_Meta_Addr;
+         States (CPU).Meta_Tail  := States (CPU).Head_Meta_Addr;
+         States (CPU).Meta_Pages := 1;
 
-      for H in Heap.Heap_ID loop
-         for C in Class_ID loop
-            Classes (H, C) := 0;
+         for H in Heap.Heap_ID loop
+            for C in Class_ID loop
+               States (CPU).Classes (H, C) := 0;
+            end loop;
          end loop;
       end loop;
 
       Initialized := True;
    end Init;
 
-   function Alloc_Desc (C : Class_ID) return Unsigned_64 is
-      Cur      : Unsigned_64 := Meta_Head;
+   function Alloc_Desc (S : in out CPU_Slab_State; C : Class_ID) return Unsigned_64 is
+      Cur      : Unsigned_64 := S.Meta_Head;
       New_Addr : System.Address;
       New_Val  : Unsigned_64;
    begin
@@ -156,20 +186,20 @@ package body Slab is
          end;
       end loop;
 
-      -- No spare descriptor left; allocate a new 4 KB metadata page from Low_Heap
-      New_Addr := Heap.Alloc (Heap.Low_Heap, Heap.Page_Size);
+      -- No spare descriptor left; allocate a new 4 KB metadata page from local arena
+      New_Addr := Heap_Arenas.Alloc (Heap.Page_Size);
       if New_Addr = System.Null_Address then
          return 0;
       end if;
       New_Val := Unsigned_64 (To_Integer (New_Addr));
 
       declare
-         Old_T : Slab_Meta_Page with Import, Address => To_Address (Integer_Address (Meta_Tail));
+         Old_T : Slab_Meta_Page with Import, Address => To_Address (Integer_Address (S.Meta_Tail));
          New_T : Slab_Meta_Page with Import, Address => New_Addr;
       begin
          Old_T.Next := New_Val;
          New_T.Next := 0;
-         New_T.Prev := Meta_Tail;
+         New_T.Prev := S.Meta_Tail;
          New_T.Used := 1;
          New_T.Pad  := 0;
 
@@ -179,8 +209,8 @@ package body Slab is
          end loop;
 
          New_T.Descs (1).Class_Idx := Unsigned_16 (C);
-         Meta_Tail                 := New_Val;
-         Meta_Pages                := Meta_Pages + 1;
+         S.Meta_Tail               := New_Val;
+         S.Meta_Pages              := S.Meta_Pages + 1;
          return Unsigned_64 (To_Integer (New_T.Descs (1)'Address));
       end;
    end Alloc_Desc;
@@ -212,7 +242,8 @@ package body Slab is
    end Claim_Free_Slot;
 
    procedure Unlink_Desc
-     (Which     : Heap.Heap_ID;
+     (S         : in out CPU_Slab_State;
+      Which     : Heap.Heap_ID;
       C         : Class_ID;
       Desc_Addr : Unsigned_64)
    is
@@ -225,7 +256,7 @@ package body Slab is
             P.Next := D.Next;
          end;
       else
-         Classes (Which, C) := D.Next;
+         S.Classes (Which, C) := D.Next;
       end if;
 
       if D.Next /= 0 then
@@ -240,7 +271,7 @@ package body Slab is
       D.Next := 0;
    end Unlink_Desc;
 
-   procedure Unlink_Meta_Page (MP_Addr : Unsigned_64) is
+   procedure Unlink_Meta_Page (S : in out CPU_Slab_State; MP_Addr : Unsigned_64) is
       MP : Slab_Meta_Page with Import, Address => To_Address (Integer_Address (MP_Addr));
    begin
       if MP.Prev /= 0 then
@@ -250,7 +281,7 @@ package body Slab is
             P.Next := MP.Next;
          end;
       else
-         Meta_Head := MP.Next;
+         S.Meta_Head := MP.Next;
       end if;
 
       if MP.Next /= 0 then
@@ -260,10 +291,10 @@ package body Slab is
             N.Prev := MP.Prev;
          end;
       else
-         Meta_Tail := MP.Prev;
+         S.Meta_Tail := MP.Prev;
       end if;
 
-      Meta_Pages := Meta_Pages - 1;
+      S.Meta_Pages := S.Meta_Pages - 1;
    end Unlink_Meta_Page;
 
    function Alloc
@@ -271,6 +302,7 @@ package body Slab is
       Which : Heap.Heap_ID := Heap.Low_Heap) return System.Address
    is
       Saved     : constant Unsigned_64 := Mask_IRQs;
+      Idx       : constant Natural     := My_CPU_Idx;
       Cls       : Natural;
       Cur       : Unsigned_64;
       Res       : System.Address;
@@ -290,13 +322,13 @@ package body Slab is
 
       Cls := Pick_Class (Bytes);
       if Cls = 0 then
-         Res := Heap.Alloc (Which, Bytes);
+         Res := Heap_Arenas.Alloc (Bytes);
          Restore_IRQs (Saved);
          return Res;
       end if;
 
-      -- 1. Try existing slab pages in this size class
-      Cur := Classes (Which, Cls);
+      -- 1. Try existing slab pages in this CPU's size class
+      Cur := States (Idx).Classes (Which, Cls);
       while Cur /= 0 loop
          Res := Claim_Free_Slot (Cur, Cls);
          if Res /= System.Null_Address then
@@ -310,23 +342,23 @@ package body Slab is
          end;
       end loop;
 
-      -- 2. Allocate a fresh 4 KB backing page before claiming a descriptor
-      New_Page := Heap.Alloc (Which, Heap.Page_Size);
+      -- 2. Allocate a fresh 4 KB backing page from this CPU's arena
+      New_Page := Heap_Arenas.Alloc (Heap.Page_Size);
       if New_Page = System.Null_Address then
          Restore_IRQs (Saved);
          return System.Null_Address;
       end if;
 
-      Desc_Addr := Alloc_Desc (Cls);
+      Desc_Addr := Alloc_Desc (States (Idx), Cls);
       if Desc_Addr = 0 then
-         Heap.Free (New_Page);
+         Heap_Arenas.Free (New_Page);
          Restore_IRQs (Saved);
          return System.Null_Address;
       end if;
 
       declare
          D        : Slab_Desc with Import, Address => To_Address (Integer_Address (Desc_Addr));
-         Old_Head : constant Unsigned_64 := Classes (Which, Cls);
+         Old_Head : constant Unsigned_64 := States (Idx).Classes (Which, Cls);
       begin
          D.Page_Base  := Unsigned_64 (To_Integer (New_Page));
          D.Prev       := 0;
@@ -344,7 +376,7 @@ package body Slab is
             end;
          end if;
 
-         Classes (Which, Cls) := Desc_Addr;
+         States (Idx).Classes (Which, Cls) := Desc_Addr;
       end;
 
       Restore_IRQs (Saved);
@@ -353,6 +385,7 @@ package body Slab is
 
    procedure Free (Addr : System.Address) is
       Saved     : constant Unsigned_64 := Mask_IRQs;
+      Idx       : constant Natural     := My_CPU_Idx;
       Addr_Val  : constant Unsigned_64 := Unsigned_64 (To_Integer (Addr));
       Page_Base : constant Unsigned_64 := Addr_Val and (not Page_Mask);
       Cur       : Unsigned_64;
@@ -378,7 +411,7 @@ package body Slab is
          return;
       end if;
 
-      Cur := Meta_Head;
+      Cur := States (Idx).Meta_Head;
       while Cur /= 0 loop
          declare
             MP : Slab_Meta_Page with Import, Address => To_Address (Integer_Address (Cur));
@@ -414,16 +447,16 @@ package body Slab is
                      Owner     := Heap.Heap_ID'Val (Natural (MP.Descs (I).Heap_Tag));
                      Free_Page := MP.Descs (I).Page_Base;
 
-                     Unlink_Desc (Owner, Cls, Desc_Addr);
+                     Unlink_Desc (States (Idx), Owner, Cls, Desc_Addr);
                      MP.Descs (I).Class_Idx := 0;
                      MP.Descs (I).Page_Base := 0;
                      MP.Used                := MP.Used - 1;
 
-                     Heap.Free (To_Address (Integer_Address (Free_Page)));
+                     Heap_Arenas.Free (To_Address (Integer_Address (Free_Page)));
 
-                     if MP.Used = 0 and then Cur /= Head_Meta_Addr then
-                        Unlink_Meta_Page (Cur);
-                        Heap.Free (To_Address (Integer_Address (Cur)));
+                     if MP.Used = 0 and then Cur /= States (Idx).Head_Meta_Addr then
+                        Unlink_Meta_Page (States (Idx), Cur);
+                        Heap_Arenas.Free (To_Address (Integer_Address (Cur)));
                      end if;
                   end if;
 
@@ -435,8 +468,8 @@ package body Slab is
          end;
       end loop;
 
-      -- Not a slab page; delegate to Heap (> 2048 B allocations or invalid pointers)
-      Heap.Free (Addr);
+      -- Not a slab page on this core; delegate to Heap_Arenas (> 2048 B or cross-core free)
+      Heap_Arenas.Free (Addr);
       Restore_IRQs (Saved);
    end Free;
 
@@ -450,14 +483,16 @@ package body Slab is
          return 0;
       end if;
 
-      Cur := Meta_Head;
-      while Cur /= 0 loop
-         declare
-            MP : Slab_Meta_Page with Import, Address => To_Address (Integer_Address (Cur));
-         begin
-            Total := Total + Unsigned_64 (MP.Used);
-            Cur   := MP.Next;
-         end;
+      for CPU in 0 .. Max_CPUs - 1 loop
+         Cur := States (CPU).Meta_Head;
+         while Cur /= 0 loop
+            declare
+               MP : Slab_Meta_Page with Import, Address => To_Address (Integer_Address (Cur));
+            begin
+               Total := Total + Unsigned_64 (MP.Used);
+               Cur   := MP.Next;
+            end;
+         end loop;
       end loop;
 
       Restore_IRQs (Saved);
@@ -474,18 +509,20 @@ package body Slab is
          return 0;
       end if;
 
-      Cur := Meta_Head;
-      while Cur /= 0 loop
-         declare
-            MP : Slab_Meta_Page with Import, Address => To_Address (Integer_Address (Cur));
-         begin
-            for I in 1 .. Descs_Per_Page loop
-               if MP.Descs (I).Class_Idx /= 0 then
-                  Total := Total + Unsigned_64 (MP.Descs (I).Used_Count);
-               end if;
-            end loop;
-            Cur := MP.Next;
-         end;
+      for CPU in 0 .. Max_CPUs - 1 loop
+         Cur := States (CPU).Meta_Head;
+         while Cur /= 0 loop
+            declare
+               MP : Slab_Meta_Page with Import, Address => To_Address (Integer_Address (Cur));
+            begin
+               for I in 1 .. Descs_Per_Page loop
+                  if MP.Descs (I).Class_Idx /= 0 then
+                     Total := Total + Unsigned_64 (MP.Descs (I).Used_Count);
+                  end if;
+               end loop;
+               Cur := MP.Next;
+            end;
+         end loop;
       end loop;
 
       Restore_IRQs (Saved);
@@ -494,13 +531,17 @@ package body Slab is
 
    function Meta_Bytes return Unsigned_64 is
       Saved : constant Unsigned_64 := Mask_IRQs;
-      Res   : Unsigned_64;
+      Res   : Unsigned_64 := 0;
    begin
       if not Initialized then
          Restore_IRQs (Saved);
          return 0;
       end if;
-      Res := (Meta_Pages - 1) * Heap.Page_Size;
+
+      for CPU in 0 .. Max_CPUs - 1 loop
+         Res := Res + (States (CPU).Meta_Pages - 1) * Heap.Page_Size;
+      end loop;
+
       Restore_IRQs (Saved);
       return Res;
    end Meta_Bytes;

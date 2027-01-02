@@ -5,6 +5,8 @@ package MPSC_Inbox is
 
    --  Allocates 0 bytes when Count = 1; O(N) bounded MPSC inbox per CPU otherwise.
    procedure Init (Count : Positive);
+   
+   type Msg_Kind is (Op_Feather, Op_Wake, Op_Free);
 
    function Has_Space (Dst : CPU_ID) return Boolean;
    function Push (Dst : CPU_ID; Msg : IPI_Message) return Boolean;

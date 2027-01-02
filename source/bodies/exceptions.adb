@@ -2,16 +2,22 @@ with Interfaces;
 with System;
 with System.Machine_Code;
 with System.Storage_Elements;
+with PCB;
+with Signals;
 with GIC;
 with Symbols;
 with Timer;
 with UART;
+with Per_CPU;
+with SWKT;
+with SWKT_FP;
 
 package body Exceptions is
    use Interfaces;
    use System;
    use System.Machine_Code;
    use System.Storage_Elements;
+   use type System.Address;
 
    procedure Put_Hex_N (Value : Unsigned_64; Nibbles : Positive) is
       Hex_Digits : constant array (0 .. 15) of Character := "0123456789ABCDEF";
@@ -210,10 +216,13 @@ package body Exceptions is
       end case;
    end Decode_ISS;
 
+   In_Fatal_Sync : Boolean := False;
+
    procedure Handle_Sync_Exception
-     (ESR : Unsigned_64;
-      ELR : Unsigned_64;
-      FAR : Unsigned_64)
+     (ESR  : Unsigned_64;
+      ELR  : Unsigned_64;
+      FAR  : Unsigned_64;
+      SPSR : Unsigned_64)
    is
       EC  : constant Unsigned_32 := Unsigned_32 (Shift_Right (ESR, 26) and 16#3F#);
       IL  : constant Boolean     := (Shift_Right (ESR, 25) and 1) /= 0;
@@ -221,7 +230,19 @@ package body Exceptions is
    begin
       Asm ("msr daifset, #0xf", Volatile => True);
 
+      if In_Fatal_Sync then
+         UART.Put_String ("<nested sync fault>" & ASCII.LF);
+         loop
+            Asm ("wfi", Volatile => True);
+         end loop;
+      end if;
+      In_Fatal_Sync := True;
+
       UART.Put_String (ASCII.LF & "=== SYNC EXCEPTION ===" & ASCII.LF);
+      UART.Put_String ("ESR_EL1 : "); UART.Put_Hex (ESR);  UART.Put_Char (ASCII.LF);
+      UART.Put_String ("ELR_EL1 : "); UART.Put_Hex (ELR);  UART.Put_Char (ASCII.LF);
+      UART.Put_String ("FAR_EL1 : "); UART.Put_Hex (FAR);  UART.Put_Char (ASCII.LF);
+      UART.Put_String ("SPSR_EL1: "); UART.Put_Hex (SPSR); UART.Put_Char (ASCII.LF);
 
       UART.Put_String ("EC     : ");
       Put_Hex_N (Unsigned_64 (EC), 2);
@@ -248,23 +269,95 @@ package body Exceptions is
       Put_Fault_Symbol (ELR);
       UART.Put_Char (ASCII.LF);
 
-      UART.Put_String ("ESR_EL1: "); UART.Put_Hex (ESR); UART.Put_Char (ASCII.LF);
-      UART.Put_String ("ELR_EL1: "); UART.Put_Hex (ELR); UART.Put_Char (ASCII.LF);
-      UART.Put_String ("FAR_EL1: "); UART.Put_Hex (FAR); UART.Put_Char (ASCII.LF);
-
       loop
          Asm ("wfi", Volatile => True);
       end loop;
    end Handle_Sync_Exception;
+   
+   
+   procedure Handle_EL0_Fault
+     (ESR  : Unsigned_64;
+      ELR  : Unsigned_64;
+      FAR  : Unsigned_64;
+      SPSR : Unsigned_64)
+     with Export,
+          Convention    => C,
+          External_Name => "handle_el0_fault";
 
-   procedure Handle_IRQ is
-      IAR   : constant Unsigned_32 := GIC.Acknowledge_IRQ;
-      INTID : constant Unsigned_32 := IAR and 16#3FF#;
+   procedure Handle_EL0_Fault
+     (ESR  : Unsigned_64;
+      ELR  : Unsigned_64;
+      FAR  : Unsigned_64;
+      SPSR : Unsigned_64)
+   is
+      EC        : constant Unsigned_32 :=
+        Unsigned_32 (Shift_Right (ESR, 26) and 16#3F#);
+      Proc_Addr : constant System.Address :=
+        PCB.Get_Current (Natural (SWKT.Current_CPU));
+      Sig       : Unsigned_32;
+      Val       : Unsigned_64;
    begin
+      if Proc_Addr = System.Null_Address then
+         Handle_Sync_Exception (ESR, ELR, FAR, SPSR);
+         return;
+      end if;
+
+      case EC is
+         when 16#20# | 16#22# | 16#24# | 16#26# =>
+            Sig := Signals.SIGMEMV;
+            Val := FAR;
+         when 16#07# | 16#28# | 16#2C# =>
+            Sig := Signals.SIGINVFPI;
+            Val := ELR;
+         when 16#00# | 16#0E# | 16#18# =>
+            Sig := Signals.SIGINVI;
+            Val := ELR;
+         when others =>
+            Handle_Sync_Exception (ESR, ELR, FAR, SPSR);
+            return;
+      end case;
+
+      declare
+         P : PCB.Process_Control_Block
+           with Import, Address => Proc_Addr;
+      begin
+         if PCB.Sys_Sigqueue_Impl (P.PID, Unsigned_64 (Sig), Val) /= 0 then
+            PCB.Sys_Exit_Impl (Proc_Addr, -Integer_64 (Sig));
+         end if;
+      end;
+   end Handle_EL0_Fault;
+   
+   
+   procedure Handle_IRQ is
+      IAR        : constant Unsigned_32 := GIC.Acknowledge_IRQ;
+      INTID      : constant Unsigned_32 := IAR and 16#3FF#;
+      SWKT_Ready : constant Boolean     :=
+        Per_CPU.Current_CPU_Addr /= System.Null_Address;
+   begin
+      if INTID >= 1020 then
+         return; -- Spurious interrupt
+      end if;
+
+      if SWKT_Ready then
+         SWKT.Enter_IRQ;
+      end if;
+
       if INTID = Timer.Timer_INTID then
          Timer.Handle_Tick;
+      elsif INTID = Unsigned_32 (UART.UART0_INTID) then
+         UART.On_RX_IRQ;
       end if;
 
       GIC.End_IRQ (IAR);
+
+      if SWKT_Ready then
+         if INTID = Timer.Timer_INTID then
+            SWKT.On_Timer_IRQ;
+         elsif INTID = Unsigned_32 (Per_CPU.IPI_SGI_ID) then
+            SWKT.On_IPI_IRQ;
+         end if;
+
+         SWKT.Exit_IRQ;
+      end if;
    end Handle_IRQ;
 end Exceptions;
